@@ -24,6 +24,7 @@ USE_PROMPT_REFINE = True         # one batched ChatGPT pass over all prompts (ch
 
 # ---- Estimated prices (USD). Subscriptions / free tier = 0 ----
 VEO_TIERS = {  # model, USD per generated second (720p, audio)
+    "draft": ("veo-3.1-lite-generate-001", 0.05),   # cheap preview to test an idea; not for final reels
     "fast": ("veo-3.1-fast-generate-001", 0.10),
     "premium": ("veo-3.1-generate-001", 0.40),
 }

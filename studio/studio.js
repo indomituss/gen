@@ -153,12 +153,9 @@ function updateEstimate() {
     else if ($('hook').checked) usd += 0.40;
     $('estimate').textContent = `About $${usd.toFixed(2)}`;
   }
-  $('hook').disabled = $('motion').checked;
 }
 $('format').onchange = updateEstimate;
-$('hook').onchange = updateEstimate;
-$('motion').onchange = updateEstimate;
-$('premium').onchange = updateEstimate;
+document.querySelectorAll('input[name=quality], input[name=motionmode]').forEach(r => r.addEventListener('change', updateEstimate));
 const syncRealNote = () => { $('realnote').hidden = !$('style').value.startsWith('ultra'); };
 $('style').addEventListener('change', syncRealNote);
 setTimeout(syncRealNote, 0);
@@ -269,7 +266,7 @@ $('generate').onsubmit = event => {
     notify('Starting generation…');
     const result = await job('/api/generate', {idea, seconds,
       language: $('language').value.toLowerCase(), format: $('format').value,
-      style: $('style').value, hook: $('hook').checked, motion: $('motion').checked, premium: $('premium').checked,
+      style: $('style').value, hook: $('hook').checked, motion: $('motion').checked, premium: $('premium').checked, draft: $('draft').checked,
       audio: genAudio ? genAudio.url : null});
     add(result, idea.slice(0, 42));
     notify(`Reel ready · ${result.duration.toFixed(2)} s`);

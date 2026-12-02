@@ -133,7 +133,8 @@ def join_segments(parts, out, duration=None):
 VEO_LENGTHS = (4, 6, 8)
 
 
-def veo_clip(run, index, prompt, keyframe, needed_s, ledger, *, attempt=0, text_fallback=True, generate_audio=True):
+def veo_clip(run, index, prompt, keyframe, needed_s, ledger, *, attempt=0, text_fallback=True, generate_audio=True,
+             speech=False):
     """Animate one keyframe into a real Veo clip (image-to-video). Cached, resumable, rate-limit safe.
 
     Returns the clip path. Clip length = shortest Veo length covering the voice line (max 8 s);
@@ -141,7 +142,8 @@ def veo_clip(run, index, prompt, keyframe, needed_s, ledger, *, attempt=0, text_
     """
     import httpx
 
-    stem = f"motion{index}" + ("" if generate_audio else "_silent") + (f"_retry{attempt}" if attempt else "")
+    stem = (f"motion{index}" + ("_speech" if speech else "" if generate_audio else "_silent")
+            + (f"_retry{attempt}" if attempt else ""))
     out = run / f"{stem}.mp4"
     if out.exists():
         return out
@@ -154,7 +156,7 @@ def veo_clip(run, index, prompt, keyframe, needed_s, ledger, *, attempt=0, text_
     cost = seconds * per_s
     op_file = run / f"{stem}_operation{'' if keyframe is not None else '_text'}.txt"
     direction = prompt.strip()
-    if generate_audio:
+    if generate_audio and not speech:
         direction += " Natural scene ambience only."
     instance = {"prompt": direction}
     if keyframe is not None:

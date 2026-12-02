@@ -22,9 +22,16 @@
 </div>
 <label>Visual style<select id="style"><option value="ultra realistic real-life footage, photoreal">Ultra realistic (real life, like phone footage)</option><option value="cinematic realistic photo">Cinematic realism</option><option value="stylized 3D animation">3D animation</option><option value="graphic hand-drawn 2D animation">2D illustration</option></select></label>
 <p id="realnote" class="note" hidden>Ultra realistic uses original fictional characters.</p>
-<label class="toggle"><input id="premium" type="checkbox"><span><strong>Premium final render</strong><small>Top Veo model at 1080p &mdash; use for finished reels</small></span></label>
-<label class="toggle"><input id="motion" type="checkbox" checked><span><strong>Full motion video</strong><small>Every shot animated by Veo &mdash; real movement, not zoomed photos</small></span></label>
-<label class="toggle"><input id="hook" type="checkbox"><span><strong>Veo opening shot</strong><small>Animate the opening and use stills for the rest</small></span></label>
+<fieldset class="choice"><legend>Video quality</legend>
+<label class="toggle"><input id="draft" type="radio" name="quality" value="draft"><span><strong>Draft preview</strong><small>Cheapest Veo (Lite) &mdash; test the idea first</small></span></label>
+<label class="toggle"><input id="std" type="radio" name="quality" value="fast" checked><span><strong>Standard</strong><small>Veo Fast &mdash; good quality, normal cost</small></span></label>
+<label class="toggle"><input id="premium" type="radio" name="quality" value="premium"><span><strong>Premium final render</strong><small>Top Veo model at 1080p &mdash; for finished reels</small></span></label>
+</fieldset>
+<fieldset class="choice"><legend>Motion</legend>
+<label class="toggle"><input id="motion" type="radio" name="motionmode" value="full" checked><span><strong>Full motion video</strong><small>Every shot animated by Veo &mdash; real movement</small></span></label>
+<label class="toggle"><input id="hook" type="radio" name="motionmode" value="hook"><span><strong>Veo opening only</strong><small>Animate the opening, stills for the rest (cheaper)</small></span></label>
+<label class="toggle"><input id="stills" type="radio" name="motionmode" value="stills"><span><strong>Stills only</strong><small>Animated photos, no Veo (cheapest preview)</small></span></label>
+</fieldset>
 <div class="estimate" hidden><strong id="estimate"></strong></div>
 <button class="primary generate" type="submit">Generate reel</button>
 </form>

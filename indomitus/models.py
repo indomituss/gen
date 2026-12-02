@@ -36,7 +36,7 @@ def claude(prompt, timeout=240):
     return j.get("result", "").strip()
 
 
-def codex(prompt, timeout=300, images=()):
+def _astra(prompt, timeout=300, images=()):
     LAST_USAGE.update(tin=0, tout=0)
     exe = shutil.which("codex.cmd") or shutil.which("codex")
     if not exe:
@@ -234,3 +234,28 @@ def gemini_watch(video: Path, prompt: str, model="gemini-3.5-flash", mime="video
             if wait is None:
                 raise
             _t.sleep(wait)
+
+
+_ASTRA_DOWN_UNTIL = 0.0  # when ChatGPT's usage limit is hit, skip Astra for a while instead of failing every call
+
+
+def codex(prompt, timeout=300, images=()):
+    """Astra (ChatGPT) first; if it is unavailable (usage limit, outage) fall back automatically:
+    text -> Claude, text+images -> Gemini Flash (which can see the images)."""
+    import time as _t
+    global _ASTRA_DOWN_UNTIL
+    if _t.time() >= _ASTRA_DOWN_UNTIL:
+        try:
+            return _astra(prompt, timeout=timeout, images=images)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "usage limit" in msg or "rate limit" in msg or "429" in msg:
+                _ASTRA_DOWN_UNTIL = _t.time() + 1800
+            print(f"   Astra unavailable ({str(exc)[:70]}); falling back")
+    if images:
+        from google.genai import types
+        parts = [types.Part.from_bytes(data=Path(i).read_bytes(), mime_type="image/png") for i in images] + [prompt]
+        r = _gemini().models.generate_content(model="gemini-3.5-flash", contents=parts)
+        LAST_USAGE.update(tin=0, tout=0)
+        return r.text
+    return claude(prompt, timeout=max(timeout, 240))

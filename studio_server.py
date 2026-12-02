@@ -51,7 +51,8 @@ def generation(data, job):
     fmt = data["format"]
     if language not in config.VOICES or fmt not in FORMATS:
         raise ValueError("Choose a supported language and format.")
-    config.VEO_TIER = "premium" if data.get("premium") is True else "fast"
+    config.VEO_TIER = ("premium" if data.get("premium") is True
+                       else "draft" if data.get("draft") is True else "fast")
     audio = None
     if data.get("audio"):  # a /media/... URL returned by /api/audio; must stay inside the output folder
         audio = (config.OUTPUT / str(data["audio"]).removeprefix("/media/")).resolve()
@@ -130,12 +131,34 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _authorized(self):
+        """Public mode (STUDIO_PASSWORD set, e.g. behind a Cloudflare Tunnel) requires HTTP Basic auth."""
+        import base64, hmac, os
+        password = os.environ.get("STUDIO_PASSWORD", "")
+        if not password:
+            return True
+        header = self.headers.get("Authorization", "")
+        try:
+            supplied = base64.b64decode(header.removeprefix("Basic ")).decode().split(":", 1)[1]
+        except Exception:
+            supplied = ""
+        if header.startswith("Basic ") and hmac.compare_digest(supplied.encode(), password.encode()):
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="IndomitusGen Studio"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
     def do_POST(self):
+        import os
+        if not self._authorized():
+            return
         host = self.headers.get("Host", "")
         origin = self.headers.get("Origin")
-        if host not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"} or (
-            origin and origin != f"http://{host}"
-        ):
+        public = bool(os.environ.get("STUDIO_PASSWORD"))
+        local = host in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+        if (not local and not public) or (origin and origin not in (f"http://{host}", f"https://{host}")):
             return self.send_json({"error": "Open the studio on localhost."}, 403)
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -178,6 +201,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(exc)}, 400)
 
     def do_GET(self):
+        if not self._authorized():
+            return
         route = urlsplit(self.path).path
         if route.startswith("/api/jobs/"):
             job = JOBS.get(route.rsplit("/", 1)[-1])

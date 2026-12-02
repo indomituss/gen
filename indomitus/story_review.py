@@ -45,7 +45,9 @@ def _verdict(response, defects, *, timed=False, max_second=4):
 
 def _prompt(intent, defects):
     return (
-        "Review this material for blocking defects only. Pass minor imperfections and creative variation. "
+        "Review this material for blocking defects only: would a viewer find it broken or unwatchable? "
+        "PASS if the shot is watchable and roughly matches the idea, even if timing, exact poses, start positions, "
+        "gestures or lip movement differ from the plan. Only reject a clear failure a normal viewer would notice. "
         "Return JSON with status pass, reject or unavailable. A reject must include defect (one of "
         + ", ".join(sorted(defects)) + "), problem (concrete visible or audible evidence), "
         "fix (specific instruction), and second (timestamp for video). "
@@ -94,7 +96,7 @@ def review_motion(clip, intent, ledger, *, needed_s=4, require_audio=True):
                      "-crf", "26", "-c:a", "aac", "-ac", "1", "-b:a", "48k", proxy)
             ledger.check(VIDEO_REVIEW_ESTIMATE)
             response = models.gemini_watch(proxy, _prompt(intent, MOTION_DEFECTS)
-                                           + " Expected audio is scene ambience without speech. For realistic shots check hand-object contact, stable faces and wardrobe, lighting continuity, and whether the visual gag is readable.")
+                                           + " Ignore the audio. For realistic shots check stable faces and wardrobe and that the visual gag is readable.")
     except Exception:
         return {"status": "unavailable"}
     ledger.add("motion_review", "gemini-flash", VIDEO_REVIEW_ESTIMATE, "estimated proxy review")

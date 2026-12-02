@@ -10,7 +10,9 @@ Pipeline (cheap -> expensive, everything cached per run so a retry never pays tw
   7. Assembly      ffmpeg       top labels, subtitles, voice over scene sound, ducked music, SFX, loudness
 """
 import hashlib
+import concurrent.futures as cf
 import json
+import threading
 import re
 import subprocess
 import textwrap
@@ -53,7 +55,7 @@ Visual style: {style}
 {guide}
 
 Rules:
-- {shots} shots, each sized for the requested total duration, with realistic takes up to 8 seconds. Every shot has clear ACTION/MOTION (no static talking heads).
+- {shots} shots of about 4 seconds each (realistic takes may run up to 8 seconds); a 4-second shot can hold two quick comic beats (action + reaction) so the pace stays fast. Every shot has clear ACTION/MOTION (no static talking heads).
 - 1-4 characters. Use a narrator only when the reference format or brief calls for one. If the brief names a person as the subject, retain
   their full name in the character name, look, and every shot featuring them. Do not substitute an archetype,
   stand-in, or lookalike. Include supporting performers only as needed. Fictional subjects are appropriate
@@ -70,6 +72,49 @@ Return ONLY JSON:
              "line": "Devanagari Hinglish line or empty", "subtitle": "same line in Roman Hinglish or empty",
              "acting": "how the line is delivered (e.g. panicking, heroic, sarcastic)",
              "sfx": one of [none, boom, impact, whoosh, riser, glitch, ding, pop, sad_trombone, tick_tock]}}]}}"""
+
+# A Veo clip is only thrown away for these; anything else (picky timing, pose, "unavailable") keeps the video.
+HARD_DEFECTS = {"invalid_media", "frozen", "identity_change", "severe_artifact", "black_bars"}
+
+VOICE_JUDGE = """Listen to this short audio take of an animated comedy line.
+Line: "{line}"  Intended delivery: {acting}
+Score 1-10 each: naturalness (sounds like a real voice actor, not robotic), emotion (matches delivery), clarity
+(every word understandable, correct pronunciation for the language), lipsync_fit (speech is the line itself, no extra words).
+Return ONLY JSON: {{"naturalness": n, "emotion": n, "clarity": n, "lipsync_fit": n, "note": "one short sentence"}}"""
+
+
+def _speaking(shot):
+    return bool(shot.get("line")) and shot.get("speaker") not in (None, "", "none", "Narrator")
+
+
+def judge_voices(run, i, shot, takes, led):
+    """Gemini listens to each take; Claude picks the winner from the scores. Cached per shot."""
+    def decide():
+        scores = {}
+        for name, path in takes.items():
+            try:
+                scores[name] = models.extract_json(models.gemini_watch(
+                    path, VOICE_JUDGE.format(line=shot.get("line", ""), acting=shot.get("acting", "")), mime="audio/wav"))
+                led.add("voice_judge", "gemini-flash", 0.002, f"shot {i + 1} {name}")
+            except Exception as exc:
+                scores[name] = {"error": str(exc)[:80]}
+        try:
+            pick = models.extract_json(models.claude(
+                "You are the voice director of an animated comedy. Pick the better take for this line. "
+                "'veo' is the video model speaking on camera (real lip-sync, prefer it if the scores are close); "
+                "'gemini' is a separate voice track. Return ONLY JSON {\"winner\": \"veo\"|\"gemini\", \"why\": str}. "
+                + json.dumps({"line": shot.get("line"), "delivery": shot.get("acting"), "scores": scores}, ensure_ascii=False)))
+            winner = pick.get("winner") if pick.get("winner") in takes else None
+        except Exception:
+            winner = None
+        if winner is None:  # Claude unavailable: simple score rule, Veo wins ties (lip-sync)
+            total = {k: sum(v.get(m, 0) for m in ("naturalness", "emotion", "clarity", "lipsync_fit"))
+                     if "error" not in v else -1 for k, v in scores.items()}
+            winner = max(total, key=lambda k: (total[k] + (1.5 if k == "veo" else 0)))
+            pick = {"winner": winner, "why": "score rule"}
+        return {"winner": winner, "why": pick.get("why", ""), "scores": scores}
+    return _cached_json(run / f"voice_pick{i}.json", decide)
+
 
 SFX = {"boom", "impact", "whoosh", "riser", "glitch", "ding", "pop", "sad_trombone", "tick_tock"}
 LABEL_FONT = "assets/fonts/Anton-Regular.ttf"
@@ -145,7 +190,7 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
     audio_tag = hashlib.sha1(Path(audio).read_bytes()).hexdigest()[:10] if audio else ""
     if audio:  # the uploaded audio decides the length
         seconds = max(4, min(120, round(media.duration(audio))))
-    run = config.OUTPUT / ("story_" + hashlib.sha1(f"story-v9|{config.VEO_TIER}|{idea}|{seconds}|{style}|{audio_tag}".encode()).hexdigest()[:8])
+    run = config.OUTPUT / ("story_" + hashlib.sha1(f"story-v10|{config.VEO_TIER}|{idea}|{seconds}|{style}|{audio_tag}".encode()).hexdigest()[:8])
     run.mkdir(parents=True, exist_ok=True)
     user_audio = None
     if audio:
@@ -163,7 +208,8 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
 
     # 1. A lightweight planner handles the first draft; Astra repairs invalid plans.
     progress("Planning story (Gemini Flash, with Astra fallback)")
-    n_shots = max(1, (seconds + 6) // 7) if realistic else max(4, min(24, round(seconds / 2.8)), (seconds + 7) // 8)
+    # Veo bills whole 4/6/8 s clips: plan cartoon shots in 4 s units so paid seconds are not wasted.
+    n_shots = max(1, (seconds + 6) // 7) if realistic else max(1, min(30, -(-seconds // 4)))
     subjects = named_subjects(idea)
     def write():
         ts = time.time()
@@ -195,15 +241,18 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
     shots, chars = script["shots"], script["characters"]
     console.print(f"  [bold]{script.get('title')}[/] · {len(chars)} characters · {len(shots)} shots")
 
-    progress("Directing action and voice delivery (Astra)")
-    directions = _cached_json(run / "directed.json", lambda: direct_shots(style, chars, shots, led, brief=idea))
-    for shot, direction in zip(shots, directions):
-        shot["acting"] = direction["delivery"]
+    # Thread-safe ledger: several steps below run at the same time.
+    _ledger_lock = threading.Lock()
+    _add, _check = led.add, led.check
+    def _safe_add(*a, **k):
+        with _ledger_lock:
+            return _add(*a, **k)
+    def _safe_check(*a, **k):
+        with _ledger_lock:
+            return _check(*a, **k)
+    led.add, led.check = _safe_add, _safe_check
 
-    # 2. Character sheets (consistency anchor for every shot)
-    sheets = {}
-    for i, c in enumerate(chars):
-        progress(f"Designing character {i + 1}/{len(chars)}: {c['name']}")
+    def _sheet(i, c):
         p = run / f"char{i}.png"
         if not p.exists():
             led.check(config.PRICES[config.ROUTES["image"]])
@@ -216,7 +265,32 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
                 led.add("character", config.ROUTES["image"], config.PRICES[config.ROUTES["image"]], c["name"])
         if not p.exists():
             raise RuntimeError(f"Google could not generate the requested subject: {c['name']}.")
-        sheets[c["name"]] = p
+
+    music = run / "music.wav"
+    def _music():
+        if music.exists() or user_audio:
+            return
+        try:
+            led.check(0.06)
+            models.lyria_music(script.get("music", "high energy cinematic phonk with dhol, comedic action, 120 bpm"), music)
+            led.add("music", "lyria-002", 0.06, "30 s instrumental")
+        except Exception as e:
+            console.print(f"  [yellow]music skipped: {str(e)[:120]}[/]")
+
+    # 2. Direction, character sheets and music are independent: do them at the same time.
+    progress(f"Directing shots, designing {len(chars)} characters and composing music (in parallel)")
+    with cf.ThreadPoolExecutor(max_workers=6) as pool:
+        fut_dir = pool.submit(lambda: _cached_json(run / "directed.json",
+                                                   lambda: direct_shots(style, chars, shots, led, brief=idea)))
+        fut_sheets = [pool.submit(_sheet, i, c) for i, c in enumerate(chars)]
+        fut_music = pool.submit(_music)
+        directions = fut_dir.result()
+        for f in fut_sheets:
+            f.result()
+        fut_music.result()
+    sheets = {c["name"]: run / f"char{i}.png" for i, c in enumerate(chars)}
+    for shot, direction in zip(shots, directions):
+        shot["acting"] = direction["delivery"]
 
     # 3. Claude directs dialogue; Gemini synthesizes the resulting performance.
     voice_directions = _cached_json(run / "voice_direction.json", lambda: direct_voice(shots, led))
@@ -225,14 +299,17 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
 
     voice_of = {c["name"]: c.get("voice", "Puck") for c in chars}
     voice_of["Narrator"] = script.get("narrator_voice", "Charon")
-    for i, s in enumerate(shots):
+    def _voice(i):
+        s = shots[i]
         if not user_audio and s.get("line") and s.get("speaker", "none") != "none":
             a = run / f"voice{i}.wav"
             if not a.exists():
-                progress(f"Voicing line {i + 1}: {s['speaker']}")
                 led.check(0.002)
                 models.gemini_tts(s["line"], voice_of.get(s["speaker"], "Puck"), a, s.get("acting", ""))
                 led.add("voice", "gemini-tts", 0.002, f"shot {i + 1} {s['speaker']}")
+    progress("Voicing all lines (in parallel)")
+    with cf.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_voice, range(len(shots))))
 
     voice_lengths = [media.duration(run / f"voice{i}.wav") if (run / f"voice{i}.wav").exists()
                      else 0 for i in range(len(shots))]
@@ -257,17 +334,6 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
                for shot, minimum in zip(shots, minimums)]
     durations = allocate_shot_times(seconds, minimums, weights)
 
-    # 4. Music (Lyria)
-    music = run / "music.wav"
-    if not music.exists() and not user_audio:
-        progress("Composing music (Lyria)")
-        try:
-            led.check(0.06)
-            models.lyria_music(script.get("music", "high energy cinematic phonk with dhol, comedic action, 120 bpm"), music)
-            led.add("music", "lyria-002", 0.06, "30 s instrumental")
-        except Exception as e:
-            console.print(f"  [yellow]music skipped: {str(e)[:120]}[/]")
-
     # First pass for every shot before spending on any motion retries.
     from .studio_media import veo_clip
     image_cost = config.PRICES[config.ROUTES["image"]]
@@ -275,9 +341,12 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
     fallback = {}
     rejected = []
     warnings = []
-    for i, (shot, direction) in enumerate(zip(shots, directions)):
+    motion_indices = set(range(len(shots)) if motion else (range(1) if hook else range(0)))
+    done_count = {'n': 0}
+
+    def _shot(i):
+        shot, direction = shots[i], directions[i]
         refs = [path for name, path in sheets.items() if name.casefold() in shot["visual"].casefold()][:3]
-        progress(f"Drawing and checking frame {i + 1}/{len(shots)}")
         correction = ""
         for attempt in range(2):
             frame = run / f"key{i}_{attempt}.png"
@@ -295,15 +364,15 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
                 fallback[i] = frame
                 break
             correction = result.get("fix", "")
-            if result["status"] == "unavailable":
-                raise RuntimeError(f"Keyframe review unavailable for shot {i + 1}. No motion was requested for it.")
+            if result["status"] == "unavailable":  # no reviewer answered: keep the frame rather than stop the reel
+                warnings.append(f"Shot {i + 1} keyframe kept without review (reviewer unavailable).")
+                fallback[i] = frame
+                break
         else:
             raise RuntimeError(f"Shot {i + 1} failed both keyframe checks. {result.get('problem', '')}")
 
-    motion_indices = range(len(shots)) if motion else (range(1) if hook else range(0))
-    for i in motion_indices:
-        direction = directions[i]
-        progress(f"Animating and checking shot {i + 1}/{len(shots)}")
+        if i not in motion_indices:
+            return
         prompt = (
             f"Start on the provided image and preserve faces, wardrobe, lighting and composition. "
             f"Visible subject movement starts within half a second and lands by {durations[i]:.2f} seconds. "
@@ -313,32 +382,48 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
             f"\"{shots[i].get('subtitle') or shots[i].get('line')}\"."
             if user_audio and (shots[i].get("subtitle") or shots[i].get("line"))
             and shots[i].get("speaker") not in (None, "", "none", "Narrator") else "")
+        speak = (not user_audio) and _speaking(shots[i])
+        if speak:
+            prompt += (f' {shots[i]["speaker"]} says, on camera and lip-synced: "{shots[i]["line"]}". '
+                       f'Delivery: {shots[i].get("acting", "")}. Only this line is spoken; natural scene sound under it.')
         try:
-            clip = veo_clip(run, i, prompt, fallback[i], durations[i], led, text_fallback=False, generate_audio=False)
+            clip = veo_clip(run, i, prompt, fallback[i], durations[i], led, text_fallback=False,
+                            generate_audio=speak, speech=speak)
         except BudgetExceeded:
             warnings.append(f"Shot {i + 1} uses a still to stay within budget.")
-            continue
+            return
         except RuntimeError as exc:
             if "filtered" not in str(exc).lower() and "input image" not in str(exc).lower():
                 raise
             warnings.append(f"Shot {i + 1} uses a still after Veo filtered the image.")
-            continue
+            return
         result = _cached_json(run / f"clip_review{i}_0.json", lambda: review_motion(clip, prompt, led, needed_s=durations[i], require_audio=False))
-        if result["status"] == "pass":
-            approved[i] = clip
-        elif result["status"] == "reject":
+        if result["status"] == "reject" and result.get("defect") in HARD_DEFECTS:
             rejected.append((i, prompt, result["fix"]))
-        else:
-            warnings.append(f"Shot {i + 1} uses a still because video review was unavailable.")
+        else:  # pass, a soft complaint, or reviewer unavailable: the real video is better than a still
+            approved[i] = clip
+            if result["status"] != "pass":
+                warnings.append(f"Shot {i + 1} kept despite reviewer note: {result.get('problem', 'review unavailable')[:80]}")
+
+
+    def _shot_tracked(i):
+        _shot(i)
+        with _ledger_lock:
+            done_count["n"] += 1
+            progress(f"Shots finished: {done_count['n']}/{len(shots)} (3 at a time: keyframe, check, Veo)")
+    progress(f"Making shots: 0/{len(shots)} (3 at a time: keyframe, check, Veo)")
+    with cf.ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(_shot_tracked, range(len(shots))))
 
     retry_cap = max(1, len(shots) // 3)
     for i, _, _ in rejected[retry_cap:]:
         warnings.append(f"Shot {i + 1} uses a still because the reel reached its retry limit.")
     for i, prompt, fix in rejected[:retry_cap]:
         progress(f"Retrying shot {i + 1} after a specific review failure")
+        speak = (not user_audio) and _speaking(shots[i])
         try:
             clip = veo_clip(run, i, prompt + " Correction: " + fix, fallback[i], durations[i], led,
-                            attempt=1, text_fallback=False, generate_audio=False)
+                            attempt=1, text_fallback=False, generate_audio=speak, speech=speak)
         except BudgetExceeded:
             warnings.append(f"Shot {i + 1} uses a still to stay within budget.")
             continue
@@ -348,10 +433,29 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
             warnings.append(f"Shot {i + 1} uses a still after Veo filtered the retry.")
             continue
         result = _cached_json(run / f"clip_review{i}_1.json", lambda: review_motion(clip, prompt, led, needed_s=durations[i], require_audio=False))
-        if result["status"] == "pass":
-            approved[i] = clip
+        if result["status"] == "reject" and result.get("defect") in HARD_DEFECTS:
+            warnings.append(f"Shot {i + 1} uses a still because the retry was also broken.")
         else:
-            warnings.append(f"Shot {i + 1} uses a still because the retry did not pass review.")
+            approved[i] = clip
+
+    # 6b. Voice audition: Veo's on-camera speech vs Gemini voice; Gemini listens, Claude picks.
+    veo_voice = {}
+    for i, shot in enumerate(shots):
+        clip = approved.get(i)
+        tts = run / f"voice{i}.wav"
+        if user_audio or not _speaking(shot) or clip is None or "_speech" not in clip.name:
+            continue
+        veo_take = run / f"voice{i}_veo.wav"
+        if not veo_take.exists():
+            media.ff("-i", clip, "-vn", "-ac", "1", "-ar", "24000", veo_take)
+        takes = {"veo": veo_take}
+        if tts.exists():
+            takes["gemini"] = tts
+        progress(f"Choosing the best voice for shot {i + 1} (Gemini listens, Claude decides)")
+        pick = judge_voices(run, i, shot, takes, led)
+        if pick["winner"] == "veo":
+            veo_voice[i] = veo_take
+        console.print(f"  shot {i + 1} voice: [bold]{pick['winner']}[/] - {pick.get('why', '')[:80]}")
 
     # 7. Assembly
     progress("Editing: labels, subtitles, voices, music, SFX")
@@ -361,7 +465,11 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
         if not voice.exists():
             voice = run / f"voice{i}.wav"
         L = durations[i]
-        if voice.exists():
+        if i in veo_voice:  # Veo's own lip-synced speech won: play the clip's audio, cut when the line ends
+            voice = veo_voice[i]
+            L = min(media.duration(approved[i]), max(L, 1.2))
+            speed = 1
+        elif voice.exists():
             # No dead air at cuts: strip the silence TTS adds before/after the line, then end the shot
             # right as the line finishes so the next scene starts immediately.
             tight = run / f"voice{i}_tight.wav"
@@ -388,7 +496,8 @@ def make_story(idea, seconds=30, style="stylized 3D animated cartoon", *, motion
         if src is not None:
             vin = ["-i", src]
             vf = f"[0:v]{fit},tpad=stop_mode=clone:stop_duration=0.12{draw}[v]"
-            scene = "[0:a]volume=0.35,apad[s]" if media.file_checks(src)["has_audio"] else "anullsrc=r=48000:cl=stereo[s]"
+            scene = ("anullsrc=r=48000:cl=stereo[s]" if i in veo_voice or not media.file_checks(src)["has_audio"]
+                     else "[0:a]volume=0.35,apad[s]")
         else:  # still fallback with a gentle push-in
             vin = ["-loop", "1", "-i", fallback[i]]
             frame_count = max(1, round(L * config.FPS))

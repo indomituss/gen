@@ -15,3 +15,5 @@ fieldset{padding:0;border:0;margin:0;min-width:0}.edit-actions{display:flex;gap:
 
 
 .soundtrack{display:flex;align-items:center;flex-wrap:wrap;gap:.7rem;padding:.7rem 1rem;border-top:1px solid var(--line)}.soundtrack span{color:var(--muted);font-size:.875rem}.soundtrack label{margin:0;display:flex;align-items:center;gap:.4rem}.soundtrack input{width:75px;margin:0}
+
+.choice{border:0;padding:0;margin:.5rem 0;display:grid;gap:.35rem}.choice legend{font-size:.82rem;color:var(--muted);margin-bottom:.3rem}
